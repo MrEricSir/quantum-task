@@ -150,9 +150,11 @@ function foodAvoidBadgeText(name, target) {
 }
 
 function foodIncreaseBadgeText(name, target) {
+  // A daily quantity (e.g. "eat 2 protein bars every day"), not a weekly total -- see
+  // the Habit.food_increase_target docstring in backend/models.py.
   if (!target) return name
-  const freq = Number.isInteger(target) ? target : target.toFixed(1)
-  return `${name} ≥ ${freq}x/week`
+  const qty = Number.isInteger(target) ? target : target.toFixed(1)
+  return `eat ${qty}+ ${name}/day`
 }
 
 export default function HabitsPage({ habits, archivedHabits = [], allTags, selectedTagIds = new Set(), onToggle, onAdd, onUpdate, onDelete, onArchive, onUnarchive, onCreateTag, isImperial = false, moodToday = null, onLogMood = null }) {
@@ -401,15 +403,11 @@ export default function HabitsPage({ habits, archivedHabits = [], allTags, selec
                       🎯 {foodIncreaseBadgeText(habit.food_increase_name, habit.food_increase_target)}
                     </span>
                     <span className="habit-card-withings-auto">↻ from food log</span>
-                    {/* Unlike food_avoid's "clean streak" (an absence with nothing to react to),
-                        this is a positive event -- so show real progress toward the week's target
-                        using the same recent_completions week every other habit's streak is built
-                        from, not a new computation. */}
-                    {habit.food_increase_target > 0 && (
-                      <span className="habit-card-clean-streak">
-                        {habit.recent_completions.filter(Boolean).length}/{Math.round(habit.food_increase_target)} this week
-                      </span>
-                    )}
+                    {/* A daily target now (see foodIncreaseBadgeText), same as every other
+                        habit -- the dots/streak/tier row below already shows day-to-day
+                        progress for every habit type, so no separate weekly-fraction line
+                        is needed here any more (there used to be one, back when this was a
+                        weekly occurrence count rather than a daily quantity). */}
                   </button>
                 )}
 

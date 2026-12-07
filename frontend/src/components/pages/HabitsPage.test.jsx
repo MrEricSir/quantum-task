@@ -210,7 +210,7 @@ describe('food-avoidance habit (food_avoid_name set)', () => {
 
 describe('food-increase habit (food_increase_name set)', () => {
   const increasing = {
-    ...base, id: 5, name: '🧪 Eat protein bar 4 times this week',
+    ...base, id: 5, name: '🧪 Eat 4 protein bars every day',
     food_increase_name: 'protein bar', food_increase_target: 4,
     recent_completions: [true, false, true, false, false, false, false],
   }
@@ -228,10 +228,9 @@ describe('food-increase habit (food_increase_name set)', () => {
     expect(onToggle).not.toHaveBeenCalled()
   })
 
-  it('shows a badge with the food name, target frequency, and this-week progress', () => {
+  it('shows a badge with the daily quantity target', () => {
     renderHabits([increasing])
-    expect(screen.getByText(/protein bar.*4x\/week/)).toBeTruthy()
-    expect(screen.getByText('2/4 this week')).toBeTruthy()
+    expect(screen.getByText(/4\+ protein bar\/day/)).toBeTruthy()
   })
 
   it('shows the check icon when completed today, same as any other habit', () => {

@@ -605,12 +605,12 @@ test.describe('habits page', () => {
     await expect(card.locator('.habit-card-clean-streak')).toHaveCount(0)
   })
 
-  test('food-increase habit has a disabled check button, a food-log badge, and this-week progress', async ({ page }) => {
+  test('food-increase habit has a disabled check button and a food-log badge with a daily quantity target', async ({ page }) => {
     await page.route(/\/api\/habits(\?|$)/, (r) => {
       const url = r.request().url()
       if (url.includes('archived=true')) return r.fulfill({ json: [] })
       const habits = [...HABITS, {
-        id: 5, name: '🧪 Eat a protein bar 4 times this week', completed_today: false, streak: 0, best_streak: 0,
+        id: 5, name: '🧪 Eat 4 protein bars every day', completed_today: false, streak: 0, best_streak: 0,
         tags: [], recurrence_rule: 'daily',
         recent_completions: [true, false, true, false, false, false, false],
         health_metric: null, is_experiment: true,
@@ -621,10 +621,9 @@ test.describe('habits page', () => {
     await page.goto('/health')
     await waitForApp(page)
 
-    const card = page.locator('.habit-card', { hasText: 'Eat a protein bar 4 times this week' })
+    const card = page.locator('.habit-card', { hasText: 'Eat 4 protein bars every day' })
     await expect(card.getByRole('button', { name: /mark complete/i })).toBeDisabled()
-    await expect(card.getByText(/protein bar.*4x\/week/)).toBeVisible()
-    await expect(card.getByText('2/4 this week')).toBeVisible()
+    await expect(card.getByText(/4\+ protein bar\/day/)).toBeVisible()
   })
 
   test('edit button is present on habit cards', async ({ page }) => {

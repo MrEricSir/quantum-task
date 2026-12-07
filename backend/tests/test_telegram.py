@@ -1045,14 +1045,14 @@ class TestBotLogFood:
         with BotTestSession() as db:
             assert db.query(models.FoodEntry).count() == 0
 
-    def _seed_active_food_increase_experiment(self, db, food_increase_name="protein bar"):
-        habit = models.Habit(name="🧪 Eat a protein bar 4 times this week",
-                              food_increase_name=food_increase_name, food_increase_target=4)
+    def _seed_active_food_increase_experiment(self, db, food_increase_name="protein bar", food_increase_target=1):
+        habit = models.Habit(name="🧪 Eat 1 protein bar every day",
+                              food_increase_name=food_increase_name, food_increase_target=food_increase_target)
         db.add(habit)
         db.commit()
         db.add(models.HealthExperiment(
             started_on=date.today().isoformat(), text="t", status="active",
-            food_increase_name=food_increase_name, food_increase_target=4,
+            food_increase_name=food_increase_name, food_increase_target=food_increase_target,
             habit_id=habit.id,
         ))
         db.commit()
@@ -1069,7 +1069,7 @@ class TestBotLogFood:
             reply = _reply_log_food({"raw_input": "protein bar"}, 0)
 
         assert "Also checked off" in reply
-        assert "Eat a protein bar 4 times this week" in reply
+        assert "Eat 1 protein bar every day" in reply
         with BotTestSession() as db:
             assert db.query(models.HabitCompletion).filter_by(habit_id=habit_id).count() == 1
 

@@ -1934,32 +1934,34 @@ class TestGenerateExperimentRoutines:
 
     def test_food_increase_experiment_creates_auto_tracked_habit(self, db):
         payload = {
-            "text": "t", "hypothesis": "h", "action": "Eat a protein bar 4 times this week",
+            "text": "t", "hypothesis": "h", "action": "Eat 2 protein bars every day",
             "health_metric": None, "health_goal": None,
             "routine_type": "food_increase", "food_increase_name": "protein bar",
-            "food_increase_target": 4,
+            "food_increase_target": 2,
         }
         with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
             exp = _generate_experiment(self.CORR, db)
 
         assert exp.food_increase_name == "protein bar"
-        assert exp.food_increase_target == 4
+        assert exp.food_increase_target == 2
         assert exp.food_name is None
         assert exp.health_metric is None
         assert exp.workout_type is None
         assert exp.habit_id is not None
         habit = db.query(models.Habit).filter_by(id=exp.habit_id).first()
         assert habit.food_increase_name == "protein bar"
-        assert habit.food_increase_target == 4
+        assert habit.food_increase_target == 2
         assert habit.food_avoid_name is None
         assert habit.health_metric is None
 
     def test_food_increase_target_out_of_range_is_discarded(self, db):
+        # Target is a DAILY quantity now (cap 1-10) -- 15 protein bars in a day isn't a
+        # sane target, so this should still be discarded under the new cap too.
         payload = {
-            "text": "t", "hypothesis": "h", "action": "Eat a protein bar 10 times this week",
+            "text": "t", "hypothesis": "h", "action": "Eat 15 protein bars every day",
             "health_metric": None, "health_goal": None,
             "routine_type": "food_increase", "food_increase_name": "protein bar",
-            "food_increase_target": 10,
+            "food_increase_target": 15,
         }
         with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
             exp = _generate_experiment(self.CORR, db)
@@ -1975,7 +1977,7 @@ class TestGenerateExperimentRoutines:
         db.commit()
 
         payload = {
-            "text": "t", "hypothesis": "h", "action": "Eat a protein bar 4 times this week",
+            "text": "t", "hypothesis": "h", "action": "Eat 4 protein bars every day",
             "health_metric": None, "health_goal": None,
             "routine_type": "food_increase", "food_increase_name": "protein bar",
             "food_increase_target": 4,
@@ -1985,6 +1987,118 @@ class TestGenerateExperimentRoutines:
 
         assert exp.food_increase_name is None
         assert exp.food_increase_target is None
+
+    def test_food_increase_dropped_when_same_food_was_recently_a_reduction(self, db):
+        # A real live bug: the reduction (food_name) and increase (food_increase_name)
+        # dedup checks used to be entirely independent, so the LLM could cycle "increase
+        # protein bar" -> skip -> "decrease protein bar" -> skip -> "increase protein
+        # bar" forever without either check ever seeing the other direction.
+        db.add(models.HealthExperiment(
+            started_on="2019-12-30", text="t", food_name="protein bar",
+            food_target_frequency=1.0, food_baseline_frequency=4.0, status="skipped",
+        ))
+        db.commit()
+
+        payload = {
+            "text": "t", "hypothesis": "h", "action": "Eat 6 protein bars every day",
+            "health_metric": None, "health_goal": None,
+            "routine_type": "food_increase", "food_increase_name": "protein bar",
+            "food_increase_target": 6,
+        }
+        with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
+            exp = _generate_experiment(self.CORR, db)
+
+        assert exp.food_increase_name is None
+        assert exp.food_increase_target is None
+
+    def test_food_reduction_dropped_when_same_food_was_recently_an_increase(self, db):
+        for i in range(4):
+            _add_food_named(db, "protein bar", days_ago=i * 5)
+        db.add(models.HealthExperiment(
+            started_on="2019-12-30", text="t", food_increase_name="protein bar",
+            food_increase_target=6.0, status="skipped",
+        ))
+        db.commit()
+
+        payload = {
+            "text": "t", "hypothesis": "h", "action": "Limit protein bar to 1x this week",
+            "health_metric": None, "health_goal": None,
+            "routine_type": "food", "food_name": "protein bar", "food_target_frequency": 1.0,
+        }
+        with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
+            exp = _generate_experiment(self.CORR, db)
+
+        assert exp.food_name is None
+        assert exp.food_target_frequency is None
+
+    def test_food_increase_dropped_when_repeat_is_two_skips_back_not_just_one(self, db):
+        # Checked against ALL of `recent` (default limit=4), not just the single most
+        # recent row -- a repeat skipped twice ago used to be invisible to the old
+        # recent[0]-only check.
+        db.add(models.HealthExperiment(
+            started_on="2019-12-20", text="t", food_increase_name="protein bar",
+            food_increase_target=4.0, status="skipped",
+        ))
+        db.add(models.HealthExperiment(
+            started_on="2019-12-27", text="t", workout_type="row",
+            workout_target_value=2.0, status="skipped",
+        ))
+        db.commit()
+
+        payload = {
+            "text": "t", "hypothesis": "h", "action": "Eat 6 protein bars every day",
+            "health_metric": None, "health_goal": None,
+            "routine_type": "food_increase", "food_increase_name": "protein bar",
+            "food_increase_target": 6,
+        }
+        with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
+            exp = _generate_experiment(self.CORR, db)
+
+        assert exp.food_increase_name is None
+        assert exp.food_increase_target is None
+
+    def test_repeated_generic_habit_action_falls_back_to_safe_canned_experiment(self, db):
+        # Generic routine_type="habit" experiments have no structured field to null out
+        # a repeat -- a real live bug: "Complete 2 more tasks than usual today" repeated
+        # week after week with only the number changed, since there was never ANY
+        # deterministic backstop for this type (unlike food/food_increase/workout above).
+        db.add(models.HealthExperiment(
+            started_on="2019-12-30", text="t",
+            action="Complete 2 more tasks than usual today", status="skipped",
+        ))
+        db.commit()
+
+        payload = {
+            "text": "t", "hypothesis": "h", "action": "Complete 3 more tasks than usual today",
+            "health_metric": None, "health_goal": None,
+            "routine_type": "habit", "workout_type": None,
+            "workout_target_value": None, "workout_unit": None,
+        }
+        with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
+            exp = _generate_experiment(self.CORR, db)
+
+        # Falls back to the same canned, safe experiment used for a failed LLM call --
+        # not the repeated "tasks" action.
+        assert exp.action is None
+        assert exp.routine_type is None
+
+    def test_different_generic_habit_action_is_not_treated_as_a_repeat(self, db):
+        db.add(models.HealthExperiment(
+            started_on="2019-12-30", text="t",
+            action="Complete 2 more tasks than usual today", status="skipped",
+        ))
+        db.commit()
+
+        payload = {
+            "text": "t", "hypothesis": "h", "action": "Meditate 15 minutes every day",
+            "health_metric": None, "health_goal": None,
+            "routine_type": "habit", "workout_type": None,
+            "workout_target_value": None, "workout_unit": None,
+        }
+        with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
+            exp = _generate_experiment(self.CORR, db)
+
+        assert exp.action == "Meditate 15 minutes every day"
 
 
 class TestMentionsUnsupportedCalorieTarget:
@@ -2385,7 +2499,7 @@ class TestGenerateExperimentCategoryPreferences:
         prompt's prohibition must still fall back to the canned experiment, not persist."""
         self._disable(db, "diet")
         payload = {
-            "text": "t", "hypothesis": "h", "action": "Eat a protein bar 4 times this week",
+            "text": "t", "hypothesis": "h", "action": "Eat 4 protein bars every day",
             "health_metric": None, "health_goal": None,
             "routine_type": "food_increase", "food_increase_name": "protein bar",
             "food_increase_target": 4,
@@ -2957,19 +3071,30 @@ class TestCheckHabitForFood:
     food_avoid_name -- not through an active HealthExperiment row, unlike
     check_habit_for_workout) -- and the mirror of check_habit_for_workout in that it's a
     positive event, so it can react the moment a matching FoodEntry is logged rather than
-    needing a daily absence sweep."""
+    needing a daily absence sweep. food_increase_target is a DAILY quantity (see
+    models.py's docstring), so -- unlike check_habit_for_workout's type-only match --
+    this counts today's matching FoodEntry rows against the target rather than checking
+    off on the first match regardless of target."""
 
-    def _habit(self, db, food_increase_name="protein bar", food_increase_target=4.0, archived=False):
+    def _habit(self, db, food_increase_name="protein bar", food_increase_target=1.0, archived=False):
         habit = models.Habit(
-            name="🧪 Eat a protein bar 4 times this week", archived=archived,
+            name="🧪 Eat 1 protein bar every day", archived=archived,
             food_increase_name=food_increase_name, food_increase_target=food_increase_target,
         )
         db.add(habit)
         db.commit()
         return habit
 
+    def _food_entry(self, db, name, on_date: date):
+        db.add(models.FoodEntry(
+            raw_input=name, name=name, category="food",
+            consumed_at=datetime.combine(on_date, datetime.min.time()).replace(hour=12),
+        ))
+        db.commit()
+
     def test_matching_food_name_checks_the_linked_habit(self, db):
         habit = self._habit(db)
+        self._food_entry(db, "protein bar", date(2026, 6, 20))
 
         result = check_habit_for_food(db, "protein bar", date(2026, 6, 20))
 
@@ -2982,6 +3107,7 @@ class TestCheckHabitForFood:
 
     def test_match_is_case_insensitive(self, db):
         habit = self._habit(db, food_increase_name="protein bar")
+        self._food_entry(db, "Protein Bar", date(2026, 6, 20))
 
         result = check_habit_for_food(db, "Protein Bar", date(2026, 6, 20))
 
@@ -2990,6 +3116,7 @@ class TestCheckHabitForFood:
 
     def test_non_matching_food_name_is_a_noop(self, db):
         habit = self._habit(db)
+        self._food_entry(db, "banana", date(2026, 6, 20))
 
         result = check_habit_for_food(db, "banana", date(2026, 6, 20))
 
@@ -2997,6 +3124,8 @@ class TestCheckHabitForFood:
         assert db.query(models.HabitCompletion).count() == 0
 
     def test_no_food_increase_habit_is_a_noop(self, db):
+        self._food_entry(db, "protein bar", date(2026, 6, 20))
+
         result = check_habit_for_food(db, "protein bar", date(2026, 6, 20))
 
         assert result is None
@@ -3004,6 +3133,7 @@ class TestCheckHabitForFood:
 
     def test_archived_habit_is_a_noop(self, db):
         self._habit(db, archived=True)
+        self._food_entry(db, "protein bar", date(2026, 6, 20))
 
         result = check_habit_for_food(db, "protein bar", date(2026, 6, 20))
 
@@ -3012,6 +3142,7 @@ class TestCheckHabitForFood:
 
     def test_already_checked_today_is_idempotent(self, db):
         habit = self._habit(db)
+        self._food_entry(db, "protein bar", date(2026, 6, 20))
         db.add(models.HabitCompletion(habit_id=habit.id, date="2026-06-20"))
         db.commit()
 
@@ -3019,6 +3150,40 @@ class TestCheckHabitForFood:
 
         assert result is not None
         assert db.query(models.HabitCompletion).filter_by(habit_id=habit.id).count() == 1
+
+    def test_below_daily_target_does_not_check_off(self, db):
+        # A real live bug this fixes: the old version checked off on the FIRST matching
+        # entry regardless of target, so a target of "eat 2 protein bars" was satisfied
+        # after logging just one.
+        self._habit(db, food_increase_target=2.0)
+        self._food_entry(db, "protein bar", date(2026, 6, 20))
+
+        result = check_habit_for_food(db, "protein bar", date(2026, 6, 20))
+
+        assert result is None
+        assert db.query(models.HabitCompletion).count() == 0
+
+    def test_reaching_daily_target_checks_off(self, db):
+        habit = self._habit(db, food_increase_target=2.0)
+        self._food_entry(db, "protein bar", date(2026, 6, 20))
+        self._food_entry(db, "protein bar", date(2026, 6, 20))
+
+        result = check_habit_for_food(db, "protein bar", date(2026, 6, 20))
+
+        assert result is not None
+        assert db.query(models.HabitCompletion).filter_by(
+            habit_id=habit.id, date="2026-06-20",
+        ).first() is not None
+
+    def test_only_todays_entries_count_toward_the_daily_target(self, db):
+        self._habit(db, food_increase_target=2.0)
+        self._food_entry(db, "protein bar", date(2026, 6, 19))  # yesterday -- doesn't count
+        self._food_entry(db, "protein bar", date(2026, 6, 20))
+
+        result = check_habit_for_food(db, "protein bar", date(2026, 6, 20))
+
+        assert result is None
+        assert db.query(models.HabitCompletion).count() == 0
 
 
 class TestCheckHabitRowWorkoutAutoLogWiring:

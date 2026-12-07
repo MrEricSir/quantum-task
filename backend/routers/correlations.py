@@ -150,13 +150,22 @@ def check_workout_for_habit(db: Session, habit_id: int, today: date) -> models.W
 
 def check_habit_for_food(db: Session, food_name: str, today: date) -> models.Habit | None:
     """If a non-archived habit is auto-tracking food_name as a food-increase target (see
-    the Habit.food_increase_name docstring in models.py), check it off for today. Mirrors
-    check_habit_for_workout: a food-increase habit's success, like a workout's, is a
-    positive event (logging a matching FoodEntry), so -- unlike the absence-based
-    food-elimination path below -- it can react to that event the moment it happens,
-    straight from the food-log write. Matching is case-insensitive exact-name, same
-    convention as check_food_avoidance_habits' own FoodEntry.name comparison. Returns the
-    habit that got checked, or None if nothing matched."""
+    the Habit.food_increase_name docstring in models.py), check it off for today once
+    enough of it has been logged today. Mirrors check_habit_for_workout: a food-increase
+    habit's success, like a workout's, is a positive event (logging a matching
+    FoodEntry), so -- unlike the absence-based food-elimination path below -- it can
+    react to that event the moment it happens, straight from the food-log write.
+
+    food_increase_target is a DAILY quantity (e.g. "eat 2 protein bars" means 2 PER DAY,
+    not 2 for the whole week -- see models.py's docstring and _EXPERIMENT_SYSTEM) -- so
+    unlike check_habit_for_workout's type-only match, this counts today's matching
+    entries and only checks off once the count reaches the target. A real live bug this
+    fixes: the old version checked off on the FIRST matching entry regardless of target,
+    which combined with a weekly-total target made "eat protein bar 10 times" read as
+    satisfied after just one bar, and more generally made any quantity-style target
+    meaningless. Matching is case-insensitive exact-name, same convention as
+    check_food_avoidance_habits' own FoodEntry.name comparison. Returns the habit that
+    got checked, or None if nothing matched or the daily target isn't met yet."""
     name = food_name.strip().lower()
     habit = (
         db.query(models.Habit)
@@ -165,6 +174,20 @@ def check_habit_for_food(db: Session, food_name: str, today: date) -> models.Hab
     )
     if not habit:
         return None
+
+    day_start = datetime.combine(today, datetime.min.time())
+    day_end = day_start + timedelta(days=1)
+    logged_today = sum(
+        1 for e in db.query(models.FoodEntry).filter(
+            models.FoodEntry.consumed_at >= day_start,
+            models.FoodEntry.consumed_at < day_end,
+        ).all()
+        if e.name.strip().lower() == name
+    )
+    target = habit.food_increase_target or 1
+    if logged_today < target:
+        return None
+
     check_habit_row(db, habit.id, today, from_workout=True)
     return habit
 
@@ -755,6 +778,57 @@ def _mentions_unsupported_calorie_target(action, hypothesis, health_metric, rout
     return bool(_RAW_CALORIE_TARGET_RE.search(combined))
 
 
+# Generic routine_type="habit" experiments (see its branch in _generate_experiment) have
+# NO structured field to compare for repeats -- no health_metric, no workout_type, no
+# food_name/food_increase_name, just free text (the prompt's own explicit design: "just
+# state the new target clearly in the action field; there's no structured field for
+# it"). That means, unlike every other experiment type, a repeat here has never had ANY
+# deterministic backstop -- it relied entirely on the LLM following the "avoid
+# repeating" prompt instruction, which it doesn't reliably do (a real live bug: "do 2
+# more tasks than usual" repeating week after week with just the number changed). This
+# is a loose keyword-overlap heuristic rather than an exact match, since the LLM varies
+# phrasing even when repeating the same underlying idea.
+_HABIT_ACTION_STOPWORDS = {
+    "a", "an", "the", "to", "of", "your", "you", "this", "that", "week", "day", "days",
+    "daily", "every", "times", "time", "do", "for", "and", "or", "at", "least", "more",
+    "per", "on", "in", "with", "by", "than", "usual", "instead",
+}
+
+
+def _habit_action_keywords(action: str) -> set[str]:
+    words = re.findall(r"[a-z]+", action.lower())
+    return {w for w in words if w not in _HABIT_ACTION_STOPWORDS and len(w) > 2}
+
+
+def _recent_generic_habit_actions(recent: list[models.HealthExperiment]) -> list[str]:
+    """Actions from recent experiments that took the generic routine_type="habit" path
+    -- identified the same way _generate_experiment's own "habit" branch does: none of
+    the structured fields are set, just free text."""
+    return [
+        r.action for r in recent
+        if r.action and not r.health_metric and not r.workout_type
+        and not r.food_name and not r.food_increase_name
+    ]
+
+
+def _is_near_duplicate_habit_action(action: str | None, recent: list[models.HealthExperiment]) -> bool:
+    """True if a newly proposed generic-habit action shares most of its meaningful
+    keywords with a recently tried generic-habit action."""
+    if not action:
+        return False
+    candidate_keywords = _habit_action_keywords(action)
+    if not candidate_keywords:
+        return False
+    for prior_action in _recent_generic_habit_actions(recent):
+        prior_keywords = _habit_action_keywords(prior_action)
+        if not prior_keywords:
+            continue
+        overlap = candidate_keywords & prior_keywords
+        if len(overlap) / min(len(candidate_keywords), len(prior_keywords)) >= 0.6:
+            return True
+    return False
+
+
 def _recent_avg_steps(db: Session, today: date, days: int = 28) -> float | None:
     """Average daily step count over the trailing `days` window, queried straight from
     WithingsMeasurement -- independent of _load_weekly_obs's weekly weight/fat-metric
@@ -1067,7 +1141,7 @@ Respond with ONLY valid JSON (no markdown, no explanation):
   "food_name": one of the frequently eaten foods given, or null,
   "food_target_frequency": numeric target occurrences/week, 0 = eliminate entirely, or null,
   "food_increase_name": the specific food/drink/snack the action is about, or null,
-  "food_increase_target": numeric target occurrences this week (1-7), or null
+  "food_increase_target": numeric DAILY quantity target (how many per day), or null
 }
 
 CRITICAL: "action" must ALWAYS contain a specific measurable target — never vague \
@@ -1117,10 +1191,12 @@ above -- no day-count needed. For a discrete weekly occurrence count, you MUST \
 append "this week" to the number (e.g. "Read 2 books this week", never a bare \
 "2 books") -- this is the one exception to "never restate the experiment's \
 overall 7-day duration" above, because without it the count reads as a daily \
-quota instead of a weekly total. If the discrete count is specifically about \
+quota instead of a weekly total. If the target is specifically about \
 eating/drinking something, though, use routine_type="food_increase" below \
 instead of "habit" -- it gets real auto-tracking from the food log, which the \
-generic habit fields can't. If "Frequently eaten foods" lists something the \
+generic habit fields can't, and (unlike the discrete weekly count just \
+described) it is always a per-day amount, never a weekly total -- see below. \
+If "Frequently eaten foods" lists something the \
 user eats regularly (e.g. "coffee — ~4.5x/week"), you may instead propose \
 reducing or eliminating it for the week to see whether it's linked to the \
 outcome. Set routine_type="food", food_name to the EXACT food name given, and \
@@ -1134,10 +1210,15 @@ of something -- a new food worth trying, or more of an occasional one, whether \
 or not it's in "Frequently eaten foods" -- set routine_type="food_increase", \
 food_increase_name to the specific food/drink name (your own wording, not \
 required to match an established list), and food_increase_target to how many \
-times this week (1-7). The action field must still state the concrete target \
-using the SAME name and number, following the pattern "Eat <food_increase_name> \
-<food_increase_target> times this week" (always with "this week" appended, same \
-reasoning as the habit case above).
+to eat EVERY DAY -- a daily quantity (habits in this app are always daily; \
+this is NOT a weekly total the way food_target_frequency above is). The \
+action field must still state the concrete target using the SAME name and \
+number, following the pattern "Eat <food_increase_target> <food_increase_name> \
+every day" -- phrase it exactly like a continuous daily habit amount (the \
+"meditate 15 min every day" pattern above), never "this week" or any other \
+day-count: the linked habit auto-checks off each day you log that food at \
+least that many times, the same way a workout-routine habit auto-checks off \
+from a matching WorkoutEntry.
 
 CONSISTENCY (important): whichever single group you populate above -- \
 health_metric/health_goal, OR routine_type="workout" with workout_*, OR \
@@ -1470,10 +1551,11 @@ def _generate_experiment(
                 food_increase_target = float(food_increase_target)
             except (TypeError, ValueError):
                 food_increase_target = None
-            # Window is always 7 days -- a target outside 1-7 isn't a sane "times this
-            # week" count, so discard rather than trust it (same defensive style as
+            # A daily quantity, not a weekly total (see _EXPERIMENT_SYSTEM) -- a target
+            # outside 1-10 isn't a sane amount of a single food/drink item to eat in one
+            # day, so discard rather than trust it (same defensive style as
             # workout_type/food_name above).
-            if food_increase_target is not None and not (1 <= food_increase_target <= 7):
+            if food_increase_target is not None and not (1 <= food_increase_target <= 10):
                 food_increase_target = None
 
         if (routine_type == "workout" and workout_type in established_workouts_by_type
@@ -1518,21 +1600,27 @@ def _generate_experiment(
                 health_metric = None
                 health_goal = None
 
-        # Don't repeat the same food target back-to-back. Unlike workout/
-        # health-metric targets (nudged upward via _nudge_if_near_duplicate
-        # below), there's no natural "nudge" direction for a reduction target
-        # that's often already 0 -- so just drop it rather than silently
-        # repeat, deterministically, regardless of whether the LLM actually
-        # followed the "avoid repeating" prompt instruction.
-        if food_name and recent and recent[0].food_name == food_name:
+        # Don't repeat the same food subject back-to-back -- checked against ALL of
+        # `recent` (not just recent[0]), and across BOTH directions (food_name reduction
+        # and food_increase_name increase alike). A real live bug: the two directions
+        # used to be checked independently against only the single most recent
+        # experiment, so the LLM could cycle "increase protein bar" -> skip -> "decrease
+        # protein bar" -> skip -> "increase protein bar" forever, since neither check
+        # ever saw the other direction's field, and a repeat two skips back (not just
+        # one) was invisible to either. Unlike workout/health-metric targets (nudged
+        # upward via _nudge_if_near_duplicate below), there's no natural "nudge"
+        # direction for a food count -- an increase target doesn't scale smoothly into a
+        # reduction target or vice versa -- so just drop it rather than silently repeat,
+        # deterministically, regardless of whether the LLM actually followed the "avoid
+        # repeating" prompt instruction.
+        recent_food_subjects = {
+            name for r in recent for name in (r.food_name, r.food_increase_name) if name
+        }
+        if food_name and food_name in recent_food_subjects:
             food_name = None
             food_target_frequency = None
             food_baseline_frequency = None
-
-        # Same reasoning as the food-reduction backstop above -- an increase target has
-        # no natural "nudge" direction either (it's a flat occurrence count, not a value
-        # that scales), so just drop a back-to-back repeat rather than silently resend it.
-        if food_increase_name and recent and recent[0].food_increase_name == food_increase_name:
+        if food_increase_name and food_increase_name in recent_food_subjects:
             food_increase_name = None
             food_increase_target = None
 
@@ -1557,6 +1645,16 @@ def _generate_experiment(
         # canned experiment instead of persisting something nobody can act on or verify.
         if _mentions_unsupported_calorie_target(action, hypothesis, health_metric, routine_type):
             raise ValueError(f"LLM proposed an unsupported calorie-target experiment: {action!r}")
+
+        # Generic routine_type="habit" experiments have no structured field to null out a
+        # repeat the way food/food_increase/workout do above -- see
+        # _is_near_duplicate_habit_action's docstring. Same reasoning as the calorie-target
+        # check just above for reusing the raise-into-safe-fallback path rather than
+        # persisting a near-identical repeat nobody asked to see again.
+        if (routine_type == "habit" and not health_metric and not workout_type
+                and not food_name and not food_increase_name
+                and _is_near_duplicate_habit_action(action, recent)):
+            raise ValueError(f"LLM repeated a recent generic habit experiment: {action!r}")
 
         # Hard-enforce the "activity" category toggle. Only health_metric needs an
         # explicit check here: routine_type="workout"/"food" are already structurally

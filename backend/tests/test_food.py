@@ -125,14 +125,14 @@ class TestFoodCRUD:
 
 class TestFoodHabitAutoCompletion:
 
-    def _seed_active_experiment(self, db_session, food_increase_name="protein bar"):
-        habit = models.Habit(name="🧪 Eat a protein bar 4 times this week",
-                              food_increase_name=food_increase_name, food_increase_target=4)
+    def _seed_active_experiment(self, db_session, food_increase_name="protein bar", food_increase_target=1):
+        habit = models.Habit(name="🧪 Eat 1 protein bar every day",
+                              food_increase_name=food_increase_name, food_increase_target=food_increase_target)
         db_session.add(habit)
         db_session.commit()
         db_session.add(models.HealthExperiment(
             started_on=date.today().isoformat(), text="t", status="active",
-            food_increase_name=food_increase_name, food_increase_target=4,
+            food_increase_name=food_increase_name, food_increase_target=food_increase_target,
             habit_id=habit.id,
         ))
         db_session.commit()
@@ -147,6 +147,26 @@ class TestFoodHabitAutoCompletion:
 
         completions = db_session.query(models.HabitCompletion).filter_by(habit_id=habit.id).all()
         assert len(completions) == 1
+
+    def test_logging_fewer_than_the_daily_target_does_not_check_the_habit(self, client, db_session, monkeypatch):
+        # food_increase_target is a daily quantity (see models.py) -- a target of 2
+        # shouldn't check off after logging just 1.
+        monkeypatch.setattr(food_router, "parse_food_entries", _mock_parse)
+        habit = self._seed_active_experiment(db_session, food_increase_target=2)
+
+        client.post("/api/food", json={"raw_input": "protein bar"})
+
+        assert db_session.query(models.HabitCompletion).filter_by(habit_id=habit.id).count() == 0
+
+    def test_reaching_the_daily_target_across_two_logs_checks_the_habit(self, client, db_session, monkeypatch):
+        monkeypatch.setattr(food_router, "parse_food_entries", _mock_parse)
+        habit = self._seed_active_experiment(db_session, food_increase_target=2)
+
+        client.post("/api/food", json={"raw_input": "protein bar"})
+        r = client.post("/api/food", json={"raw_input": "protein bar"})
+        assert r.status_code == 201
+
+        assert db_session.query(models.HabitCompletion).filter_by(habit_id=habit.id).count() == 1
 
     def test_logging_a_non_matching_food_does_not_check_the_habit(self, client, db_session, monkeypatch):
         monkeypatch.setattr(food_router, "parse_food_entries", _mock_parse)
