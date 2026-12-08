@@ -29,7 +29,8 @@ from routers.correlations import (
     get_or_generate_active_experiment, _strip_redundant_action_duration,
     _week_start, _current_isoweek, check_habit_for_workout, check_workout_for_habit,
     check_food_avoidance_habits, check_habit_for_food, _recent_avg_steps,
-    _mentions_unsupported_calorie_target,
+    _mentions_unsupported_calorie_target, _safe_fallback_experiment,
+    _mine_absolute_metric_goal_from_text, _is_near_duplicate_habit_action,
     _routine_identity, _routine_adhered, _routine_effect, get_routine_summary,
     _compute_correlations, _compute_segments,
     _neglected_workout_category, _last_week_win, _top_past_winner,
@@ -1696,6 +1697,72 @@ def _fake_llm_client(payload):
     return client
 
 
+class TestIsNearDuplicateHabitAction:
+    """Direct unit tests for the keyword-overlap heuristic -- see
+    TestGenerateExperimentRoutines' repeat-dedup tests below for how
+    _generate_experiment actually wires this in. Only ever compares against OTHER
+    generic-habit rows (no health_metric/workout_type/food_name/food_increase_name) --
+    rows with any of those are a different experiment type and must never count."""
+
+    def _recent(self, *, action=None, health_metric=None, workout_type=None,
+                food_name=None, food_increase_name=None):
+        return models.HealthExperiment(
+            started_on="2019-12-30", text="t", action=action,
+            health_metric=health_metric, workout_type=workout_type,
+            food_name=food_name, food_increase_name=food_increase_name,
+        )
+
+    def test_near_identical_action_with_only_the_number_changed_is_a_duplicate(self):
+        recent = [self._recent(action="Complete 2 more tasks than usual today")]
+        assert _is_near_duplicate_habit_action(
+            "Complete 3 more tasks than usual today", recent,
+        ) is True
+
+    def test_genuinely_different_action_is_not_a_duplicate(self):
+        recent = [self._recent(action="Complete 2 more tasks than usual today")]
+        assert _is_near_duplicate_habit_action("Meditate 15 minutes every day", recent) is False
+
+    def test_no_recent_experiments_is_not_a_duplicate(self):
+        assert _is_near_duplicate_habit_action("Meditate 15 minutes every day", []) is False
+
+    def test_none_action_is_not_a_duplicate(self):
+        recent = [self._recent(action="Complete 2 more tasks than usual today")]
+        assert _is_near_duplicate_habit_action(None, recent) is False
+
+    def test_a_recent_row_with_health_metric_is_never_compared_against(self):
+        # That row is a Withings-metric experiment, not a generic habit -- it must not
+        # feed into this heuristic even if its action text happens to overlap.
+        recent = [self._recent(action="Walk 8,000 steps every day", health_metric="steps")]
+        assert _is_near_duplicate_habit_action("Walk 8,000 steps every day", recent) is False
+
+    def test_a_recent_row_with_workout_type_is_never_compared_against(self):
+        recent = [self._recent(action="Row 2 mi every day", workout_type="row")]
+        assert _is_near_duplicate_habit_action("Row 2 mi every day", recent) is False
+
+    def test_a_recent_row_with_food_name_is_never_compared_against(self):
+        recent = [self._recent(action="Cut out coffee entirely this week", food_name="coffee")]
+        assert _is_near_duplicate_habit_action("Cut out coffee entirely this week", recent) is False
+
+    def test_a_recent_row_with_food_increase_name_is_never_compared_against(self):
+        recent = [self._recent(
+            action="Eat 2 protein bars every day", food_increase_name="protein bar",
+        )]
+        assert _is_near_duplicate_habit_action("Eat 2 protein bars every day", recent) is False
+
+    def test_partial_overlap_below_threshold_is_not_a_duplicate(self):
+        recent = [self._recent(action="Read 2 books this week")]
+        assert _is_near_duplicate_habit_action("Read before bed every night", recent) is False
+
+    def test_checks_against_every_recent_row_not_just_the_first(self):
+        recent = [
+            self._recent(action="Row 2 mi every day", workout_type="row"),
+            self._recent(action="Complete 2 more tasks than usual today"),
+        ]
+        assert _is_near_duplicate_habit_action(
+            "Complete 3 more tasks than usual today", recent,
+        ) is True
+
+
 class TestGenerateExperimentRoutines:
 
     CORR = [{"factor": "x", "outcome": "y", "r": 0.5, "p": 0.01, "n": 10}]
@@ -1758,16 +1825,22 @@ class TestGenerateExperimentRoutines:
         assert exp.routine_type == "workout"
 
     def test_llm_failure_falls_back_without_crashing(self, db):
-        """A malformed/failed LLM call falls back to the canned steps
-        experiment -- routine_type must be initialized in that except branch
-        too, or building the HealthExperiment row raises a NameError."""
+        """A malformed/failed LLM call falls back to a safe canned experiment --
+        routine_type must be initialized in that except branch too, or building the
+        HealthExperiment row raises a NameError. No Withings steps data is seeded here,
+        so the fallback can't compute a real step goal and uses the no-data-required
+        walk habit instead (see _safe_fallback_experiment) -- it must still be a real,
+        checkable habit, not an inert placeholder with no action/habit at all (a real
+        live bug: the old canned fallback had action=None, so NO habit ever got
+        created for it, even though its text read like a real computed target)."""
         broken_client = MagicMock()
         broken_client.chat.completions.create.side_effect = RuntimeError("boom")
         with patch("routers.correlations.llm_client", return_value=broken_client):
             exp = _generate_experiment(self.CORR, db)
 
         assert exp.routine_type is None
-        assert exp.action is None
+        assert exp.action == "Take a 20-minute walk every day"
+        assert exp.habit_id is not None
 
     def test_llm_failure_is_logged_not_silently_swallowed(self, db, capsys):
         """Used to be a bare `except Exception:` with zero logging -- a real,
@@ -2078,9 +2151,11 @@ class TestGenerateExperimentRoutines:
             exp = _generate_experiment(self.CORR, db)
 
         # Falls back to the same canned, safe experiment used for a failed LLM call --
-        # not the repeated "tasks" action.
-        assert exp.action is None
+        # not the repeated "tasks" action -- but that fallback must still be a real,
+        # checkable habit (see _safe_fallback_experiment), not an inert placeholder.
+        assert exp.action != "Complete 3 more tasks than usual today"
         assert exp.routine_type is None
+        assert exp.habit_id is not None
 
     def test_different_generic_habit_action_is_not_treated_as_a_repeat(self, db):
         db.add(models.HealthExperiment(
@@ -2202,9 +2277,10 @@ class TestGenerateExperimentUnsupportedCalorieTarget:
         with patch("routers.correlations.llm_client", return_value=fake_client):
             exp = _generate_experiment(self.CORR_WITH_CALORIES, db, today=date.today())
 
-        assert exp.action is None
-        assert exp.health_metric is None
-        assert exp.habit_id is None
+        # Discarded -- but the safe fallback it lands on must still be a real, checkable
+        # habit (see _safe_fallback_experiment), not an inert placeholder.
+        assert "kcal" not in (exp.action or "")
+        assert exp.habit_id is not None
 
     def test_a_genuinely_supported_experiment_is_not_discarded(self, db):
         fake_client = _fake_llm_client(self.STEPS_PAYLOAD)
@@ -2509,7 +2585,12 @@ class TestGenerateExperimentCategoryPreferences:
 
         assert exp.food_increase_name is None
         assert exp.routine_type is None
-        assert "step count" in exp.text
+        # "diet" being disabled doesn't affect "activity" -- the fallback should still
+        # land on a real, checkable habit (no Withings data seeded here, so the
+        # no-data-required walk habit, not a food/diet-related one).
+        assert exp.action is not None
+        assert exp.habit_id is not None
+        assert "protein bar" not in exp.text.lower()
 
     def test_no_disabled_categories_note_when_nothing_disabled(self, db):
         fake_client = _fake_llm_client(self.STEPS_PAYLOAD)
@@ -2528,8 +2609,12 @@ class TestGenerateExperimentCategoryPreferences:
         with patch("routers.correlations.llm_client", return_value=fake_client):
             exp = _generate_experiment([{"factor": "x", "outcome": "y", "r": 0.5, "p": 0.01, "n": 10}], db)
 
+        # Unlike the diet-disabled case above, there's no other category to fall back to
+        # here (_safe_fallback_experiment's only non-inert option is a walk/steps habit,
+        # which IS "activity") -- so this one stays a fully inert placeholder, no habit.
         assert exp.action is None
         assert exp.health_metric is None
+        assert exp.habit_id is None
         assert exp.habit_id is None
 
     def test_last_week_win_skipped_when_its_category_is_disabled(self, db):
@@ -2610,6 +2695,226 @@ class TestRecentAvgSteps:
 
     def test_returns_none_with_no_step_data(self, db):
         assert _recent_avg_steps(db, date(2026, 6, 20), days=28) is None
+
+
+class TestSafeFallbackExperiment:
+    """Direct unit tests for the helper _generate_experiment falls back to on ANY
+    failure path -- a genuine LLM call error, an unsupported-calorie-target rejection,
+    a disabled-category rejection, or a repeated-generic-habit rejection (see each of
+    their own raise sites in _generate_experiment). A real live bug: this used to be a
+    bare static string with action=None, which meant NO habit ever got created for it
+    (habit creation is gated on `if action:`) -- so the user saw an experiment whose text
+    literally claimed a computed 10%-over-average step target, with nothing underneath
+    it to actually check off or verify. These tests pin down exactly what gets returned
+    in each case so that contract can't silently regress back to an inert placeholder."""
+
+    ALL_CATEGORIES = {"activity", "diet", "habits"}
+
+    def test_computes_a_real_goal_from_recent_step_average_when_data_exists(self, db):
+        today = date(2026, 6, 20)
+        for i in range(14):
+            db.add(models.WithingsMeasurement(
+                date=(today - timedelta(days=i)).isoformat(), metric="steps", value=6000.0,
+            ))
+        db.commit()
+
+        text, hypothesis, action, health_metric, health_goal = _safe_fallback_experiment(
+            db, today, self.ALL_CATEGORIES,
+        )
+
+        assert health_metric == "steps"
+        assert health_goal == 6600.0  # 6000 * 1.10
+        assert "6,600" in action
+        assert action  # truthy -- _generate_experiment's habit creation is gated on this
+        assert "6,600" in text
+        assert hypothesis
+
+    def test_falls_back_to_a_no_data_habit_when_no_step_data_exists(self, db):
+        text, hypothesis, action, health_metric, health_goal = _safe_fallback_experiment(
+            db, date(2026, 6, 20), self.ALL_CATEGORIES,
+        )
+
+        assert health_metric is None
+        assert health_goal is None
+        assert action  # still a real, checkable habit -- not an inert placeholder
+        assert text
+        assert hypothesis
+
+    def test_stays_fully_inert_when_activity_is_disabled(self, db):
+        # Even with real step data on hand, a disabled "activity" category must not
+        # leak through this fallback -- same posture as the calorie/food-increase
+        # category backstops elsewhere in this file. There's no other universally
+        # safe, data-independent suggestion to fall back to instead.
+        today = date(2026, 6, 20)
+        for i in range(14):
+            db.add(models.WithingsMeasurement(
+                date=(today - timedelta(days=i)).isoformat(), metric="steps", value=6000.0,
+            ))
+        db.commit()
+
+        text, hypothesis, action, health_metric, health_goal = _safe_fallback_experiment(
+            db, today, {"diet", "habits"},
+        )
+
+        assert action is None
+        assert health_metric is None
+        assert health_goal is None
+        assert text  # still shows SOMETHING on the page, just nothing to act on
+
+    def test_every_non_inert_branch_produces_something_the_caller_will_actually_track(self, db):
+        """Belt-and-suspenders: whatever this returns, if action is truthy it must come
+        with enough to be useful -- either a real health_metric+health_goal pair, or
+        nothing (a plain manually-checkable habit is fine too, but never a goal without
+        its metric or vice versa)."""
+        today = date(2026, 6, 20)
+        for seeded in (True, False):
+            if seeded:
+                db.add(models.WithingsMeasurement(date=today.isoformat(), metric="steps", value=5000.0))
+                db.commit()
+            text, hypothesis, action, health_metric, health_goal = _safe_fallback_experiment(
+                db, today, self.ALL_CATEGORIES,
+            )
+            assert action
+            assert (health_metric is None) == (health_goal is None)
+
+
+class TestMineAbsoluteMetricGoalFromText:
+    """Unit tests for the fat_ratio/weight mirror of _mine_step_goal_from_text's text
+    mining -- see TestGenerateExperimentAbsoluteMetricGoalFallback below for how
+    _generate_experiment actually wires this in. Until this existed, a fat_ratio/weight
+    experiment with a missing JSON health_goal silently created a habit with no number
+    to check against at all -- the same "looks trackable but isn't" bug as the steps
+    case, just reachable straight from the LLM's own response rather than only through
+    the failure/backstop fallback path."""
+
+    def test_existing_goal_passes_through_unchanged(self):
+        assert _mine_absolute_metric_goal_from_text(
+            "Reduce body fat to 18%", "h", "fat_ratio", 18.0,
+        ) == 18.0
+
+    def test_mines_fat_ratio_percentage_from_action_text(self):
+        assert _mine_absolute_metric_goal_from_text(
+            "Reduce body fat to 18%", "h", "fat_ratio", None,
+        ) == 18.0
+
+    def test_mines_fat_ratio_percentage_from_hypothesis_when_action_has_none(self):
+        assert _mine_absolute_metric_goal_from_text(
+            "Focus on body composition", "Get down to 18% body fat", "fat_ratio", None,
+        ) == 18.0
+
+    def test_implausible_fat_ratio_percentage_is_rejected(self):
+        assert _mine_absolute_metric_goal_from_text(
+            "Reduce body fat to 95%", "h", "fat_ratio", None,
+        ) is None
+
+    def test_no_percentage_anywhere_returns_none(self):
+        assert _mine_absolute_metric_goal_from_text(
+            "Reduce body fat", "Just generally eat better", "fat_ratio", None,
+        ) is None
+
+    def test_mines_weight_in_pounds_from_action_text(self):
+        assert _mine_absolute_metric_goal_from_text(
+            "Get down to 165 lbs", "h", "weight", None,
+        ) == 165.0
+
+    def test_mines_weight_in_kg(self):
+        assert _mine_absolute_metric_goal_from_text(
+            "Get down to 75 kg", "h", "weight", None,
+        ) == 75.0
+
+    def test_implausible_weight_is_rejected(self):
+        assert _mine_absolute_metric_goal_from_text(
+            "Get down to 9000 lbs", "h", "weight", None,
+        ) is None
+
+    def test_steps_metric_is_not_handled_by_this_function(self):
+        # Steps has its own dedicated mining (_mine_step_goal_from_text, which also
+        # needs a recent average to resolve a relative target) -- this function must
+        # not accidentally also match a stray number for it.
+        assert _mine_absolute_metric_goal_from_text(
+            "Walk 8,000 steps every day", "h", "steps", None,
+        ) is None
+
+    def test_none_health_metric_returns_none(self):
+        assert _mine_absolute_metric_goal_from_text("Some action", "h", None, None) is None
+
+
+class TestGenerateExperimentAbsoluteMetricGoalFallback:
+    """Integration coverage for how _generate_experiment wires _mine_absolute_metric_goal_from_text
+    in: a goal-less fat_ratio/weight proposal must either recover a real number from the
+    prose, or be nulled out entirely -- never persisted as a goal-less, untrackable
+    target."""
+
+    CORR = [{"factor": "x", "outcome": "y", "r": 0.5, "p": 0.01, "n": 10}]
+
+    def test_recovers_fat_ratio_goal_from_action_text_when_json_goal_is_missing(self, db):
+        payload = {
+            "text": "t", "hypothesis": "h", "action": "Reduce body fat to 18%",
+            "health_metric": "fat_ratio", "health_goal": None,
+            "routine_type": None, "workout_type": None,
+            "workout_target_value": None, "workout_unit": None,
+        }
+        with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
+            exp = _generate_experiment(self.CORR, db)
+
+        assert exp.health_metric == "fat_ratio"
+        assert exp.health_goal == 18.0
+        assert exp.habit_id is not None
+
+    def test_recovers_weight_goal_from_action_text_when_json_goal_is_missing(self, db):
+        payload = {
+            "text": "t", "hypothesis": "h", "action": "Get down to 165 lbs",
+            "health_metric": "weight", "health_goal": None,
+            "routine_type": None, "workout_type": None,
+            "workout_target_value": None, "workout_unit": None,
+        }
+        with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
+            exp = _generate_experiment(self.CORR, db)
+
+        assert exp.health_metric == "weight"
+        assert exp.health_goal == 165.0
+        assert exp.habit_id is not None
+
+    def test_fat_ratio_with_no_recoverable_goal_is_nulled_not_persisted_goalless(self, db):
+        payload = {
+            "text": "t", "hypothesis": "h", "action": "Improve body composition",
+            "health_metric": "fat_ratio", "health_goal": None,
+            "routine_type": None, "workout_type": None,
+            "workout_target_value": None, "workout_unit": None,
+        }
+        with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
+            exp = _generate_experiment(self.CORR, db)
+
+        # health_metric must never end up set without a health_goal to go with it --
+        # that combination is an untrackable experiment, worse than having neither.
+        assert exp.health_metric is None
+        assert exp.health_goal is None
+
+    def test_weight_with_no_recoverable_goal_is_nulled_not_persisted_goalless(self, db):
+        payload = {
+            "text": "t", "hypothesis": "h", "action": "Focus on losing weight",
+            "health_metric": "weight", "health_goal": None,
+            "routine_type": None, "workout_type": None,
+            "workout_target_value": None, "workout_unit": None,
+        }
+        with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
+            exp = _generate_experiment(self.CORR, db)
+
+        assert exp.health_metric is None
+        assert exp.health_goal is None
+
+    def test_explicit_json_goal_is_trusted_without_needing_text_mining(self, db):
+        payload = {
+            "text": "t", "hypothesis": "h", "action": "Reduce body fat to 18%",
+            "health_metric": "fat_ratio", "health_goal": 18.0,
+            "routine_type": None, "workout_type": None,
+            "workout_target_value": None, "workout_unit": None,
+        }
+        with patch("routers.correlations.llm_client", return_value=_fake_llm_client(payload)):
+            exp = _generate_experiment(self.CORR, db)
+
+        assert exp.health_metric == "fat_ratio"
+        assert exp.health_goal == 18.0
 
 
 class TestGenerateExperimentStepGoalFallback:

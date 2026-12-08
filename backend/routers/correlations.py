@@ -846,6 +846,60 @@ def _recent_avg_steps(db: Session, today: date, days: int = 28) -> float | None:
     return round(sum(values) / len(values), 1) if values else None
 
 
+def _safe_fallback_experiment(
+    db: Session, today: date, enabled_categories: set[str],
+) -> tuple[str, str | None, str | None, str | None, float | None]:
+    """(text, hypothesis, action, health_metric, health_goal) for whenever
+    _generate_experiment can't trust what it got back -- a genuine LLM call failure, or
+    one of its own deterministic backstops raising to reject an unsupported/repeated
+    suggestion (see _mentions_unsupported_calorie_target and
+    _is_near_duplicate_habit_action). This used to be a bare static string with
+    action=None -- which meant NO habit ever got created for it, since habit creation in
+    _generate_experiment is gated on `if action:`. A real live bug: the canned text
+    literally said "increasing your daily step count by 10% compared to your recent
+    average," which reads as a real, computed target, but no number was ever actually
+    computed and nothing was ever created to check off -- and this path fires often
+    enough (every LLM failure, every rejected suggestion, including every time the
+    habit-repeat backstop above now catches a near-duplicate) that users hit it
+    regularly, not as a rare edge case.
+
+    Prefers a real steps goal computed from the user's own recent average -- the exact
+    same math _mine_step_goal_from_text's _resolve_step_goal uses for a relative "+10%"
+    target elsewhere in this file -- when there's enough Withings data to compute one.
+    Falls back further to a plain daily habit that needs no stored biometric data at all
+    when there isn't, so this path always produces something genuinely trackable rather
+    than a placeholder that merely looks like it does.
+
+    Only when "activity" is disabled does this stay a fully inert placeholder (no
+    action, so no habit either) -- same posture as the calorie/food-increase category
+    backstops elsewhere in this file: a disabled category must never leak through,
+    including via this fallback, and there's no other universally safe, data-
+    independent suggestion to offer instead without inventing a new category this
+    function has no business deciding on its own."""
+    if "activity" not in enabled_categories:
+        text = (
+            "Keep logging your health data -- we'll suggest a new experiment once "
+            "there's more to work with."
+        )
+        return text, None, None, None, None
+
+    recent_avg = _recent_avg_steps(db, today)
+    if recent_avg:
+        goal = round(recent_avg * 1.10)
+        action = f"Walk {goal:,} steps every day"
+        text = (
+            f"Try increasing your daily step count by 10%, to {goal:,} steps, "
+            f"compared to your recent average of {round(recent_avg):,}."
+        )
+        hypothesis = "More consistent movement should correlate with better weight outcomes."
+        return text, hypothesis, action, "steps", float(goal)
+
+    action = "Take a 20-minute walk every day"
+    text = "Try a short daily walk -- a simple, low-risk way to move more consistently."
+    hypothesis = "More consistent movement should correlate with better weight outcomes."
+    return text, hypothesis, action, None, None
+
+
 def _recent_experiments(db: Session, limit: int = 4) -> list[models.HealthExperiment]:
     """Most recent experiments (any status), for duplicate-avoidance context."""
     return (
@@ -1345,6 +1399,43 @@ def _mine_step_goal_from_text(
     return health_metric, health_goal
 
 
+def _mine_absolute_metric_goal_from_text(
+    action: str | None, hypothesis: str | None,
+    health_metric: str | None, health_goal: float | None,
+) -> float | None:
+    """fat_ratio/weight mirror of _mine_step_goal_from_text's text-mining -- the LLM's
+    JSON health_goal is just as unreliable for these two metrics as it is for steps (same
+    "prose is authoritative, JSON numbers aren't" reasoning), but until now there was no
+    text-mining fallback OR null-guard for them at all: a fat_ratio/weight experiment
+    with a missing health_goal silently created a habit with no actual number to check
+    against, the exact same "looks trackable but isn't" bug just fixed for steps via
+    _safe_fallback_experiment, just reachable from the LLM's own direct response instead
+    of only the failure/backstop fallback path.
+
+    Unlike steps, these targets are always absolute (e.g. "reduce body fat to 18%", "get
+    down to 165 lbs") -- there's no recent-average relative case to compute from, so if
+    there's no number in the JSON and none recoverable from the text either, there is
+    nothing to recover; the caller must null health_metric out entirely rather than
+    persist an unverifiable goal-less target (same posture as the steps final guard
+    above)."""
+    if health_goal is not None:
+        return health_goal
+    combined = f"{action or ''} {hypothesis or ''}"
+    if health_metric == "fat_ratio":
+        m = re.search(r'(\d+(?:\.\d+)?)\s*%', combined)
+        if not m:
+            return None
+        pct = float(m.group(1))
+        return pct if 1 <= pct <= 60 else None
+    if health_metric == "weight":
+        m = re.search(r'([\d,]+(?:\.\d+)?)\s*(?:lbs?|kgs?)\b', combined, re.I)
+        if not m:
+            return None
+        val = float(m.group(1).replace(",", ""))
+        return val if 30 <= val <= 600 else None
+    return None
+
+
 def _generate_experiment(
     correlations: list[dict], db: Session, today: date | None = None,
     tz_offset_minutes: int = 0,
@@ -1628,6 +1719,15 @@ def _generate_experiment(
             db, today, routine_type, action, hypothesis, health_metric, health_goal,
         )
 
+        # fat_ratio/weight counterpart to the steps mining/null-guard just above -- see
+        # _mine_absolute_metric_goal_from_text's docstring.
+        if health_metric in ("fat_ratio", "weight") and health_goal is None:
+            health_goal = _mine_absolute_metric_goal_from_text(
+                action, hypothesis, health_metric, health_goal,
+            )
+            if health_goal is None:
+                health_metric = None
+
         # Deterministic duplicate-avoidance backstop, regardless of whether the
         # LLM actually followed the "avoid repeating" prompt instruction above.
         health_goal, workout_target_value = _nudge_if_near_duplicate(
@@ -1686,11 +1786,9 @@ def _generate_experiment(
         # zero trace in the logs to explain why. Print, don't raise: a broken experiment
         # generation shouldn't break the page.
         print(f"[correlations] experiment generation error: {e}")
-        text = "Try increasing your daily step count by 10% compared to your recent average."
-        hypothesis = "More consistent movement should correlate with better weight outcomes."
-        action = None
-        health_metric = None
-        health_goal = None
+        text, hypothesis, action, health_metric, health_goal = _safe_fallback_experiment(
+            db, today, enabled_categories,
+        )
         routine_type = None
         workout_type = None
         workout_target_value = None
